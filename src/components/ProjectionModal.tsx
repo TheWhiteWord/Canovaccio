@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { X, EyeOff } from "lucide-react";
-import { buildActorMessages, getBranch } from "../shared/engineHelpers.js";
+import {
+  buildActorMessages,
+  formatBeatNumber,
+  getBeatDisplayNumberMap,
+  getBranch,
+} from "../shared/engineHelpers.js";
 import type { BeatNode, CanovaccioPacket, TakeTreeState } from "../shared/types.js";
 
 interface ProjectionModalProps {
@@ -30,6 +35,11 @@ export function ProjectionModal({ packet, tree, beat, onClose }: ProjectionModal
     const full = getBranch(tree, beat.parent_id ?? beat.beat_id);
     return beat.parent_id ? full : [beat];
   }, [tree, beat]);
+
+  const beatLabel = useMemo(() => {
+    const full = getBranch(tree, beat.beat_id);
+    return formatBeatNumber(beat.beat_id, getBeatDisplayNumberMap(full));
+  }, [tree, beat.beat_id]);
 
   const messages = useMemo(() => {
     if (!selectedActorId) return [];
@@ -68,7 +78,7 @@ export function ProjectionModal({ packet, tree, beat, onClose }: ProjectionModal
               Projection Inspector
             </h2>
             <p className="text-xs text-[#8A929A] mt-1 font-mono">
-              Filtered context before <span className="text-white">{beat.beat_id}</span>
+              Filtered context before <span className="text-white">{beatLabel}</span>
               <span className="mx-1.5" aria-hidden="true">·</span>
               {hiddenCount} rival subtext {hiddenCount === 1 ? "thought" : "thoughts"} stripped
             </p>

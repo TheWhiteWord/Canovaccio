@@ -1,11 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pause, Play, X } from "lucide-react";
 import { PRESET_PACKETS } from "./shared/presets.js";
-import { createInitialTakeTree, nextBeatId } from "./shared/engineHelpers.js";
+import {
+  createInitialTakeTree,
+  getBranch,
+  nextBeatId,
+  sliceBranchSegments,
+} from "./shared/engineHelpers.js";
 import type {
   BeatNode,
+  BridgeBeatResponse,
+  BridgeReadinessResponse,
   CanovaccioPacket,
+  CheckContinuityResponse,
+  EditMode,
+  EvaluateSceneResponse,
   PlaywrightOutput,
+  RefineBeatResponse,
+  SceneSuggestion,
   StepBeatResponse,
   SystemOnePulse,
   TakeTreeState,
@@ -14,11 +26,30 @@ import { RehearseView } from "./components/RehearseView.js";
 import { TakeTreeView } from "./components/TakeTreeView.js";
 import { ScriptView } from "./components/ScriptView.js";
 import { SetupView } from "./components/SetupView.js";
+import { SettingsView } from "./components/SettingsView.js";
 import { ProjectionModal } from "./components/ProjectionModal.js";
+import {
+  DEFAULT_ENGINE_SETTINGS,
+  clampEngineSettings,
+} from "./shared/settings.js";
+import type { EngineSettings } from "./shared/types.js";
 
-type TabKey = "rehearse" | "takes" | "script" | "setup";
+type TabKey = "rehearse" | "takes" | "script" | "setup" | "settings";
 
 const STORAGE_KEY = "canovaccio_studio_v1";
+const SETTINGS_STORAGE_KEY = "canovaccio_settings_v1";
+
+function loadSavedSettings(): EngineSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (raw) {
+      return clampEngineSettings(JSON.parse(raw));
+    }
+  } catch {
+    // Fallback to defaults
+  }
+  return structuredClone(DEFAULT_ENGINE_SETTINGS);
+}
 
 interface SavedState {
   packet: CanovaccioPacket;
@@ -59,16 +90,27 @@ export default function App() {
   const [savedStats, setSavedStats] = useState(initial.current.savedStats);
   const [lastPulse, setLastPulse] = useState<SystemOnePulse | null>(null);
   const [isBusy, setIsBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<
+    null | "step" | "refine" | "evaluate" | "readiness" | "bridge" | "pulse" | "continuity"
+  >(null);
   const [isAutoRunning, setIsAutoRunning] = useState(false);
   const [isCompiling, setIsCompiling] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [continuityStatus, setContinuityStatus] = useState<{
+    warningsCount: number;
+    beatsChecked: number;
+    checkedAt: string;
+  } | null>(null);
   const [inspectBeat, setInspectBeat] = useState<BeatNode | null>(null);
+  const [settings, setSettings] = useState<EngineSettings>(() => loadSavedSettings());
 
   const autoStopRef = useRef(false);
   const treeRef = useRef(tree);
   const packetRef = useRef(packet);
+  const settingsRef = useRef(settings);
   treeRef.current = tree;
   packetRef.current = packet;
+  settingsRef.current = settings;
 
   // Persist workspace to localStorage
   useEffect(() => {
@@ -80,10 +122,20 @@ export default function App() {
     }
   }, [packet, tree, scriptOutput, savedStats]);
 
+  // Persist EngineSettings separately so switching scenes never wipes tuning preferences
+  useEffect(() => {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [settings]);
+
   const handleStepBeat = useCallback(
     async (options?: { forceDirectorCheck?: boolean }): Promise<StepBeatResponse | null> => {
       setErrorMsg(null);
       setIsBusy(true);
+      setBusyAction("step");
       try {
         const res = await fetch("/api/rehearsal/step", {
           method: "POST",
@@ -91,7 +143,8 @@ export default function App() {
           body: JSON.stringify({
             packet: packetRef.current,
             tree: treeRef.current,
-            options: { maxRewinds: 3, ...options },
+            settings: settingsRef.current,
+            options: { maxRewinds: settingsRef.current.limits.maxRewinds, ...options },
           }),
         });
         const data = await res.json();
@@ -112,6 +165,7 @@ export default function App() {
         return null;
       } finally {
         setIsBusy(false);
+        setBusyAction(null);
       }
     },
     []
@@ -128,7 +182,7 @@ export default function App() {
     setIsAutoRunning(true);
     setErrorMsg(null);
 
-    const maxSteps = 12;
+    const maxSteps = settingsRef.current.limits.maxAutoSteps;
     for (let i = 0; i < maxSteps; i++) {
       if (autoStopRef.current) break;
       const result = await handleStepBeat();
@@ -141,11 +195,12 @@ export default function App() {
   const handlePulseOnly = useCallback(async () => {
     setErrorMsg(null);
     setIsBusy(true);
+    setBusyAction("pulse");
     try {
       const res = await fetch("/api/rehearsal/pulse", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ packet, tree }),
+        body: JSON.stringify({ packet, tree, settings: settingsRef.current }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || `Pulse failed (${res.status})`);
@@ -154,8 +209,356 @@ export default function App() {
       setErrorMsg(err instanceof Error ? err.message : "Failed to sample pulse");
     } finally {
       setIsBusy(false);
+      setBusyAction(null);
     }
   }, [packet, tree]);
+
+  const handleRefineBeat = useCallback(
+    async (
+      targetBeatId: string,
+      instruction: string,
+      mode: EditMode,
+      preserveElements?: string[]
+    ): Promise<boolean> => {
+      setErrorMsg(null);
+      setIsBusy(true);
+      setBusyAction("refine");
+      try {
+        const res = await fetch("/api/rehearsal/refine", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            packet: packetRef.current,
+            tree: treeRef.current,
+            targetBeatId,
+            instruction,
+            mode,
+            preserveElements,
+            settings: settingsRef.current,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.error || `Refine failed (${res.status})`);
+        const typed = data as RefineBeatResponse;
+        setTree(typed.tree);
+        treeRef.current = typed.tree;
+        return true;
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to refine beat");
+        return false;
+      } finally {
+        setIsBusy(false);
+        setBusyAction(null);
+      }
+    },
+    []
+  );
+
+  const handleEvaluateScene = useCallback(async () => {
+    setErrorMsg(null);
+    setIsBusy(true);
+    setBusyAction("evaluate");
+    try {
+      const res = await fetch("/api/rehearsal/evaluate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          packet: packetRef.current,
+          tree: treeRef.current,
+          priorObjective: treeRef.current.scene_evaluation?.objective ?? null,
+          settings: settingsRef.current,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || `Evaluation failed (${res.status})`);
+      const typed = data as EvaluateSceneResponse;
+      setTree(typed.tree);
+      treeRef.current = typed.tree;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to evaluate scene");
+    } finally {
+      setIsBusy(false);
+      setBusyAction(null);
+    }
+  }, []);
+
+  const handleCheckContinuity = useCallback(async () => {
+    setErrorMsg(null);
+    setIsBusy(true);
+    setBusyAction("continuity");
+    try {
+      const res = await fetch("/api/rehearsal/continuity", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          packet: packetRef.current,
+          tree: treeRef.current,
+          settings: settingsRef.current,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || `Continuity check failed (${res.status})`);
+      const typed = data as CheckContinuityResponse;
+      setTree(typed.tree);
+      treeRef.current = typed.tree;
+      const checkedBeats = getBranch(typed.tree).filter((b) => b.impulse_type !== "START").length;
+      setContinuityStatus({
+        warningsCount: typed.warnings_count,
+        beatsChecked: checkedBeats,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to check continuity");
+    } finally {
+      setIsBusy(false);
+      setBusyAction(null);
+    }
+  }, []);
+
+  const handleDismissContinuityWarning = useCallback((beatId: string, warningIndex: number) => {
+    setTree((prev) => {
+      const node = prev.nodes[beatId];
+      if (!node || !node.continuity_warnings) return prev;
+      const nextWarnings = node.continuity_warnings.filter((_, i) => i !== warningIndex);
+      const nextTree: TakeTreeState = {
+        ...prev,
+        nodes: {
+          ...prev.nodes,
+          [beatId]: { ...node, continuity_warnings: nextWarnings },
+        },
+      };
+      treeRef.current = nextTree;
+      return nextTree;
+    });
+  }, []);
+
+  const handleStartSectionRetake = useCallback(
+    (
+      startBeatId: string,
+      endBeatId: string,
+      objective: string,
+      mode: EditMode,
+      preserveElements?: string[]
+    ) => {
+      try {
+        const current = treeRef.current;
+        const branch = getBranch(current);
+        const { prefix, tail } = sliceBranchSegments(branch, startBeatId, endBeatId);
+        const prefixBeat = prefix[prefix.length - 1];
+        if (!prefixBeat) {
+          throw new Error("Could not locate prefix anchor for section retake.");
+        }
+        const nextTakeNum =
+          mode === "fork" ? current.take_counter + 1 : current.take_counter;
+        const nextBranchName =
+          mode === "fork" ? `take_${nextTakeNum}` : current.current_branch_name;
+        const cleanPreserve = (preserveElements ?? [])
+          .map((item) => item.trim())
+          .filter(Boolean);
+        const updated: TakeTreeState = {
+          ...current,
+          head_id: prefixBeat.beat_id,
+          take_counter: nextTakeNum,
+          current_branch_name: nextBranchName,
+          status: "idle",
+          section_retake: {
+            active: true,
+            mode,
+            prefix_beat_id: prefixBeat.beat_id,
+            original_start_beat_id: startBeatId,
+            original_end_beat_id: endBeatId,
+            original_branch_head_id: current.head_id,
+            original_branch_name: current.current_branch_name,
+            locked_tail_beat_ids: tail.map((b) => b.beat_id),
+            objective: objective.trim(),
+            ...(cleanPreserve.length > 0 ? { preserve_elements: cleanPreserve } : {}),
+            branch_name: nextBranchName,
+            generated_beat_ids: [],
+            bridge_readiness: null,
+          },
+        };
+        setErrorMsg(null);
+        setTree(updated);
+        treeRef.current = updated;
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "Invalid section range");
+      }
+    },
+    []
+  );
+
+  const handleCancelSectionRetake = useCallback(() => {
+    setTree((prev) => {
+      const session = prev.section_retake;
+      if (!session) return prev;
+      const next: TakeTreeState = {
+        ...prev,
+        head_id: session.original_branch_head_id,
+        current_branch_name: session.original_branch_name,
+        section_retake: null,
+      };
+      treeRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const updateSuggestionStatus = useCallback(
+    (suggestionId: string, status: SceneSuggestion["status"]) => {
+      setTree((prev) => {
+        const evalObj = prev.scene_evaluation;
+        if (!evalObj) return prev;
+        const baseList: SceneSuggestion[] =
+          evalObj.suggestions ??
+          (evalObj.recommended_action !== "none" && evalObj.suggested_instruction
+            ? [
+                {
+                  id: `legacy_${evalObj.evaluated_head_id}`,
+                  action: evalObj.recommended_action,
+                  target_beat_id: evalObj.target_beat_id,
+                  section_start_beat_id: evalObj.section_start_beat_id,
+                  section_end_beat_id: evalObj.section_end_beat_id,
+                  instruction: evalObj.suggested_instruction,
+                  reason: evalObj.diagnosis,
+                  status: "proposed",
+                  created_at: evalObj.created_at,
+                },
+              ]
+            : []);
+        const nextSuggestions = baseList.map((s) =>
+          s.id === suggestionId ? { ...s, status } : s
+        );
+        const nextTree: TakeTreeState = {
+          ...prev,
+          scene_evaluation: { ...evalObj, suggestions: nextSuggestions },
+        };
+        treeRef.current = nextTree;
+        return nextTree;
+      });
+    },
+    []
+  );
+
+  const handleRejectSuggestion = useCallback(
+    (suggestionId: string) => {
+      updateSuggestionStatus(suggestionId, "rejected");
+    },
+    [updateSuggestionStatus]
+  );
+
+  const handleDeleteSuggestion = useCallback((suggestionId: string) => {
+    setTree((prev) => {
+      const evalObj = prev.scene_evaluation;
+      if (!evalObj) return prev;
+      const baseList: SceneSuggestion[] =
+        evalObj.suggestions ??
+        (evalObj.recommended_action !== "none" && evalObj.suggested_instruction
+          ? [
+              {
+                id: `legacy_${evalObj.evaluated_head_id}`,
+                action: evalObj.recommended_action,
+                target_beat_id: evalObj.target_beat_id,
+                section_start_beat_id: evalObj.section_start_beat_id,
+                section_end_beat_id: evalObj.section_end_beat_id,
+                instruction: evalObj.suggested_instruction,
+                reason: evalObj.diagnosis,
+                status: "proposed",
+                created_at: evalObj.created_at,
+              },
+            ]
+          : []);
+      const nextSuggestions = baseList.filter((s) => s.id !== suggestionId);
+      const nextTree: TakeTreeState = {
+        ...prev,
+        scene_evaluation: { ...evalObj, suggestions: nextSuggestions },
+      };
+      treeRef.current = nextTree;
+      return nextTree;
+    });
+  }, []);
+
+  const handleAcceptSuggestion = useCallback(
+    async (suggestion: SceneSuggestion) => {
+      if (suggestion.action === "refine_beat" && suggestion.target_beat_id) {
+        const ok = await handleRefineBeat(
+          suggestion.target_beat_id,
+          suggestion.instruction,
+          "fork",
+          suggestion.preserve_elements
+        );
+        if (ok) {
+          updateSuggestionStatus(suggestion.id, "accepted");
+        }
+      } else if (
+        suggestion.action === "retake_section" &&
+        suggestion.section_start_beat_id &&
+        suggestion.section_end_beat_id
+      ) {
+        handleStartSectionRetake(
+          suggestion.section_start_beat_id,
+          suggestion.section_end_beat_id,
+          suggestion.instruction,
+          "fork",
+          suggestion.preserve_elements
+        );
+        updateSuggestionStatus(suggestion.id, "accepted");
+      }
+    },
+    [handleRefineBeat, handleStartSectionRetake, updateSuggestionStatus]
+  );
+
+  const handleCheckBridgeReadiness = useCallback(async () => {
+    setErrorMsg(null);
+    setIsBusy(true);
+    setBusyAction("readiness");
+    try {
+      const res = await fetch("/api/rehearsal/bridge-readiness", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          packet: packetRef.current,
+          tree: treeRef.current,
+          settings: settingsRef.current,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || `Bridge check failed (${res.status})`);
+      const typed = data as BridgeReadinessResponse;
+      setTree(typed.tree);
+      treeRef.current = typed.tree;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to check bridge readiness");
+    } finally {
+      setIsBusy(false);
+      setBusyAction(null);
+    }
+  }, []);
+
+  const handleBridgeBeat = useCallback(async () => {
+    setErrorMsg(null);
+    setIsBusy(true);
+    setBusyAction("bridge");
+    try {
+      const res = await fetch("/api/rehearsal/bridge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          packet: packetRef.current,
+          tree: treeRef.current,
+          settings: settingsRef.current,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || `Bridge beat failed (${res.status})`);
+      const typed = data as BridgeBeatResponse;
+      setTree(typed.tree);
+      treeRef.current = typed.tree;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to run bridge beat");
+    } finally {
+      setIsBusy(false);
+      setBusyAction(null);
+    }
+  }, []);
 
   const handleCompileScript = useCallback(
     async (includeAnchors: boolean) => {
@@ -165,7 +568,12 @@ export default function App() {
         const res = await fetch("/api/playwright/compile", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ packet, tree, includeAnchors }),
+          body: JSON.stringify({
+            packet,
+            tree,
+            includeAnchors,
+            settings: settingsRef.current,
+          }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data?.error || `Compile failed (${res.status})`);
@@ -189,6 +597,7 @@ export default function App() {
     setScriptOutput(null);
     setLastPulse(null);
     setSavedStats({ director: 0, world: 0 });
+    setContinuityStatus(null);
     setErrorMsg(null);
   };
 
@@ -199,6 +608,7 @@ export default function App() {
     setScriptOutput(null);
     setLastPulse(null);
     setSavedStats({ director: 0, world: 0 });
+    setContinuityStatus(null);
     setErrorMsg(null);
   };
 
@@ -301,6 +711,7 @@ export default function App() {
     { key: "takes", label: "Takes" },
     { key: "script", label: "Script" },
     { key: "setup", label: "Setup" },
+    { key: "settings", label: "Settings" },
   ];
 
   return (
@@ -379,9 +790,11 @@ export default function App() {
             packet={packet}
             tree={tree}
             isBusy={isBusy}
+            busyAction={busyAction}
             isAutoRunning={isAutoRunning}
             lastPulse={lastPulse}
             savedStats={savedStats}
+            maxRewinds={settings.limits.maxRewinds}
             onSelectPreset={handleSelectPreset}
             onStepBeat={handleStepBeat}
             onPulseOnly={handlePulseOnly}
@@ -390,6 +803,19 @@ export default function App() {
             onInjectWorldCue={handleInjectWorldCue}
             onUpdateProp={handleUpdateProp}
             onRewindTo={handleRewindTo}
+            onRefineBeat={handleRefineBeat}
+            onEvaluateScene={handleEvaluateScene}
+            onCheckContinuity={handleCheckContinuity}
+            continuityStatus={continuityStatus}
+            onDismissContinuityStatus={() => setContinuityStatus(null)}
+            onDismissContinuityWarning={handleDismissContinuityWarning}
+            onAcceptSuggestion={handleAcceptSuggestion}
+            onRejectSuggestion={handleRejectSuggestion}
+            onDeleteSuggestion={handleDeleteSuggestion}
+            onStartSectionRetake={handleStartSectionRetake}
+            onCancelSectionRetake={handleCancelSectionRetake}
+            onCheckBridgeReadiness={handleCheckBridgeReadiness}
+            onBridgeBeat={handleBridgeBeat}
             onInspectBeat={setInspectBeat}
           />
         )}
@@ -409,6 +835,8 @@ export default function App() {
             tree={tree}
             scriptOutput={scriptOutput}
             isCompiling={isCompiling}
+            defaultIncludeAnchors={settings.playwright.defaultIncludeAnchors}
+            defaultBodyOnly={settings.playwright.defaultBodyOnly}
             onCompile={handleCompileScript}
             onJumpRewind={(beatId) =>
               handleRewindTo(
@@ -426,6 +854,15 @@ export default function App() {
             tree={tree}
             scriptOutput={scriptOutput}
             onUpdatePacket={handleUpdatePacket}
+          />
+        )}
+
+        {activeTab === "settings" && (
+          <SettingsView
+            settings={settings}
+            actors={packet.actors}
+            onChange={(next) => setSettings(clampEngineSettings(next))}
+            onReset={() => setSettings(structuredClone(DEFAULT_ENGINE_SETTINGS))}
           />
         )}
       </main>

@@ -63,10 +63,12 @@ def build_actor_system_prompt(packet: CanovaccioPacket, actor_id: str) -> str:
         f"- World rules: {' | '.join(packet.stage.world_rules)}\n\n"
         "[IMPROV RULES]\n"
         "1. SUBTEXT FIRST: Never say exactly what you are thinking. Let your physical action carry what your words hide.\n"
-        "2. NO ECHOING: Never repeat the other character's key words back at them. Pivot, attack, deflect, or stay silent.\n"
-        "3. PHYSICAL GROUNDING: Interact only with props/zones listed in the Stage State.\n"
-        "4. ECONOMICAL SPEECH: Film/stage dialogue is short. Max 1-2 sentences.\n"
-        "5. Output ONLY valid JSON with keys in this exact order: private_subtext, tactic, physical_action, dialogue."
+        "2. ACTIONS CAN ANSWER: Sometimes a gesture, stillness, look away, or continuing a task says more than words. "
+        "Actions can be small, subtle, passive, reactive, or reflective — not every beat needs bold blocking.\n"
+        "3. NO ECHOING: Never repeat the other character's key words back at them. Pivot, attack, deflect, or stay silent.\n"
+        "4. PHYSICAL GROUNDING: Interact only with props/zones listed in the Stage State.\n"
+        "5. ECONOMICAL SPEECH OR SILENCE: Film/stage dialogue is short (max 1-2 sentences) — or null when silence, hesitation, or a quiet reaction is stronger.\n"
+        "6. Output ONLY valid JSON with keys in this exact order: private_subtext, tactic, physical_action, dialogue."
     )
 
 
@@ -94,6 +96,12 @@ def build_actor_messages(
                     )
                 messages.append({"role": "user", "content": prompt_text})
                 pending_public_events.clear()
+            elif messages and messages[-1]["role"] == "assistant":
+                # Keep strict user/assistant alternation across consecutive same-actor beats
+                cont = "[The moment holds — you still have the floor.]"
+                if node.get("consumed_whisper"):
+                    cont += f"\n\n[DIRECTOR WHISPER TO YOU ONLY]: {node['consumed_whisper']}"
+                messages.append({"role": "user", "content": cont})
             eff_dialogue = get_effective_dialogue(branch, i)
             self_json = json.dumps(
                 {
@@ -125,17 +133,68 @@ def build_actor_messages(
     if pending_whisper:
         tail_parts.append(f"[DIRECTOR WHISPER TO YOU ONLY]: {pending_whisper}")
 
-    hint = ""
     if impulse_type == "SILENT_ACTION":
-        hint = " (Output dialogue as null — pure physical silence!)"
+        hint = " (Output dialogue as null — pure non-verbal beat: subtle, passive, reactive, reflective, hesitant, or tense stillness.)"
     elif impulse_type == "INTERRUPT":
         hint = " (Cut off the previous speaker mid-thought with sharp urgency!)"
+    else:
+        hint = " (Spoken line optional — you may still output dialogue as null if a quiet reaction, pause, or physical action answers more strongly than words.)"
 
     tail_parts.append(
         f"[YOUR IMPULSE TYPE]: {impulse_type}{hint}\nRespond in character as {actor_name}."
     )
     messages.append({"role": "user", "content": "\n".join(tail_parts)})
     return messages
+
+
+def build_refinement_messages(
+    packet: CanovaccioPacket,
+    actor_id: str,
+    prefix_branch: list[dict[str, Any]],
+    target_beat: dict[str, Any],
+    instruction: str,
+) -> list[dict[str, str]]:
+    """Build owner-targeted refinement messages preserving strict anti-mind-reading blindness."""
+    actor = next((a for a in packet.actors if a.id == actor_id), None)
+    actor_name = actor.name if actor else actor_id
+    impulse = target_beat.get("impulse_type") or "SPEAK"
+    base = build_actor_messages(
+        packet, actor_id, prefix_branch, "SPEAK" if impulse == "START" else impulse, None
+    )
+    current_draft = json.dumps(
+        {
+            "private_subtext": target_beat.get("private_subtext"),
+            "tactic": target_beat.get("tactic"),
+            "physical_action": target_beat.get("resolved_action"),
+            "dialogue": target_beat.get("dialogue"),
+        }
+    )
+    prior_notes = "\n".join(
+        f'  {idx + 1}. "{rev["instruction"]}"'
+        for idx, rev in enumerate((target_beat.get("revision_history") or [])[-3:])
+    )
+    parts = [
+        f"[REFINEMENT REQUEST — KEEP THIS SAME TURN AS {actor_name}]",
+        "You already delivered this beat:",
+        current_draft,
+    ]
+    if prior_notes:
+        parts.append(f"\n[EARLIER NOTES ON THIS BEAT]\n{prior_notes}")
+    parts.append(f"\n[DIRECTOR REFINEMENT NOTE TO YOU ONLY]: {instruction}")
+    parts.append(
+        f"Revise ONLY this same beat (do NOT skip ahead or react to future turns). "
+        f"Keep your character truth, impulse type ({impulse}), and stage continuity."
+    )
+    if impulse == "SILENT_ACTION":
+        parts.append("Output dialogue as null.")
+    else:
+        parts.append("Output dialogue as a short spoken line or null if silence answers stronger.")
+    note_block = "\n".join(parts)
+    if base and base[-1]["role"] == "user":
+        base[-1] = {"role": "user", "content": f"{base[-1]['content']}\n\n{note_block}"}
+    else:
+        base.append({"role": "user", "content": note_block})
+    return base
 
 
 def serialize_branch_for_director(branch: list[dict[str, Any]]) -> str:

@@ -17,11 +17,16 @@ from .grammars import (
 from .models import (
     TACTICS,
     CanovaccioPacket,
+    clamp_engine_settings,
     compose_scene_heading,
     compute_interrupt_cut,
+    get_active_rhythm_note,
     get_branch,
     get_effective_dialogue,
     next_beat_id,
+    resolve_actor_config,
+    resolve_effective_arbiter,
+    resolve_role_config,
     utc_now_iso,
 )
 from .projection import (
@@ -61,18 +66,30 @@ class RehearsalEngine:
         arbiter: Optional[DecisionArbiter] = None,
         generator: Optional[CreativeGenerator] = None,
         backend: Optional[str] = None,
+        settings: Optional[dict[str, Any]] = None,
     ):
+        self.settings = clamp_engine_settings(settings)
         if arbiter is not None and generator is not None:
-            self.backend = backend or "custom"
+            self.backend = backend or self.settings["provider"]
             self.arbiter = arbiter
             self.generator = generator
         else:
-            mode, arb, gen = create_providers(backend)
+            arb_cfg = resolve_role_config(self.settings, "arbiter")
+            mode, arb, gen = create_providers(
+                backend=backend or (self.settings["provider"] if settings else None),
+                arbiter_backend=resolve_effective_arbiter(self.settings) if settings else None,
+                arbiter_model=arb_cfg["model"] if settings else None,
+            )
             self.backend = mode
             self.arbiter = arb
             self.generator = gen
 
-    def run_pulse(self, packet: CanovaccioPacket, branch: list[dict[str, Any]]) -> dict[str, Any]:
+    def run_pulse(
+        self,
+        packet: CanovaccioPacket,
+        branch: list[dict[str, Any]],
+        completed_beats: Optional[list[int]] = None,
+    ) -> dict[str, Any]:
         recent = [
             {
                 "beat_id": n["beat_id"],
@@ -86,11 +103,15 @@ class RehearsalEngine:
             }
             for i, n in enumerate(branch[-6:])
         ]
+        active_rhythm_note = get_active_rhythm_note(branch)
         state_payload = {
             "scene_spine": packet.spine,
             "start_polarity": packet.start_polarity,
             "end_polarity": packet.end_polarity,
             "soft_beats": packet.soft_beats,
+            "completed_beats": list(completed_beats or []),
+            "rhythm_arc": (packet.rhythm_arc or "").strip() or None,
+            "active_rhythm_note": active_rhythm_note,
             "continuity_warnings": packet.continuity_warnings,
             "beat_count": max(0, len(branch) - 1),
             "last_speaker": branch[-1]["speaker_id"] if branch else "WORLD",
@@ -107,7 +128,7 @@ class RehearsalEngine:
             "recent_beats": recent,
         }
         actor_criteria = {
-            a.id: f"{a.name} speaks or physically reacts immediately next."
+            a.id: f"{a.name} acts next (may speak, stay silent, or take a consecutive beat)."
             for a in packet.actors
         }
         actor_criteria["WORLD"] = "Silence hangs or the room/off-stage environment shifts."
@@ -116,20 +137,28 @@ class RehearsalEngine:
             "next_actor": {
                 "type": "choice",
                 "instructions": (
-                    "Given the emotional pressure and who spoke last in `recent_beats`, "
-                    "who has the strongest dramatic impulse to act RIGHT NOW? "
+                    "Given the emotional pressure, `active_rhythm_note`, `rhythm_arc`, and `soft_beats` "
+                    "progress, who has the strongest dramatic impulse RIGHT NOW? Do NOT force ping-pong "
+                    "alternation — the SAME actor as `last_speaker` may continue if they would hold the "
+                    "floor, react in silence, hesitate, or follow through before passing the beat. "
                     "Avoid opening silently on WORLD at beat 0."
                 ),
                 "criteria": actor_criteria,
             },
             "impulse_type": {
                 "type": "choice",
-                "instructions": "What kind of dramatic beat should immediately follow the last beat?",
+                "instructions": (
+                    "What kind of dramatic beat best fits `active_rhythm_note`, `rhythm_arc`, and the "
+                    "scene's current soft beat? Allow asymmetrical rhythm rather than defaulting to constant speech."
+                ),
                 "criteria": {
-                    "SPEAK": "Verbal response with concise physical blocking.",
-                    "SILENT_ACTION": "Non-verbal physical reaction or heavy silence (no dialogue).",
-                    "INTERRUPT": "Cuts off the previous speaker mid-thought due to high trigger.",
-                    "WORLD_BEAT": "Off-stage noise, lighting, or prop shift interrupts the stalemate.",
+                    "SPEAK": "Spoken beat with physical behavior (the actor may still choose silence if action answers better).",
+                    "SILENT_ACTION": (
+                        "Non-verbal beat (no dialogue): subtle, passive, reactive, reflective, hesitant, "
+                        "observational, or tense stillness."
+                    ),
+                    "INTERRUPT": "Cuts off the previous speaker mid-thought when urgency or emotion spikes.",
+                    "WORLD_BEAT": "Off-stage noise, lighting, pause in the room, or prop shift alters the atmosphere.",
                 },
             },
             "tension": {
@@ -201,15 +230,23 @@ class RehearsalEngine:
         packet: CanovaccioPacket,
         input_tree: dict[str, Any],
         *,
-        max_rewinds: int = 3,
+        max_rewinds: Optional[int] = None,
         force_actor_id: Optional[str] = None,
         force_impulse_type: Optional[str] = None,
         force_director_check: bool = False,
     ) -> dict[str, Any]:
+        s = self.settings
+        l_cfg = s["limits"]
+        t_cfg = s["thresholds"]
+        g_cfg = s["guardrails"]
+        ll_cfg = s["llama"]
+
+        effective_max_rewinds = int(l_cfg["maxRewinds"] if max_rewinds is None else max_rewinds)
+
         tree = copy.deepcopy(input_tree)
         branch = get_branch(tree)
         prev_node = branch[-1]
-        pulse = self.run_pulse(packet, branch)
+        pulse = self.run_pulse(packet, branch, tree.get("completed_beats", []))
 
         chosen_actor = force_actor_id or pulse["next_actor"]["choice"]
         chosen_impulse = force_impulse_type or pulse["impulse_type"]["choice"]
@@ -265,26 +302,48 @@ class RehearsalEngine:
             actor = packet.actors[actor_idx]
             whisper = tree.get("whispers", {}).pop(actor.id, None)
             msgs = build_actor_messages(packet, actor.id, branch, chosen_impulse, whisper)
-            grammar = ACTOR_GBNF_SILENT if chosen_impulse == "SILENT_ACTION" else ACTOR_GBNF_SPEAK
+            use_gbnf = bool(ll_cfg["useGbnfGrammars"]) and self.backend == "llama"
+            grammar = (
+                (ACTOR_GBNF_SILENT if chosen_impulse == "SILENT_ACTION" else ACTOR_GBNF_SPEAK)
+                if use_gbnf
+                else None
+            )
+            actor_cfg = resolve_actor_config(s, actor.id, actor.name)
+            p_cfg = actor_cfg["params"]
+            lora_ov = actor_cfg.get("lora")
+            lora_idx = int(lora_ov["idx"]) if lora_ov else actor.lora_idx
+            lora_scale = float(lora_ov["scale"]) if lora_ov else 1.0
 
             proposal = self.generator.chat_json(
                 messages=msgs,
                 json_schema=ACTOR_JSON_SCHEMA,
+                model=str(actor_cfg["model"]),
                 slot_id=actor_idx,
+                use_kv_slots=bool(ll_cfg["useKvSlots"]),
+                cache_prompt=bool(ll_cfg["cachePrompt"]),
                 grammar=grammar,
-                lora_idx=actor.lora_idx,
-                thinking_level="minimal",
+                lora_idx=lora_idx,
+                lora_scale=lora_scale,
+                thinking_level=str(p_cfg["thinkingLevel"]),
+                temperature=float(p_cfg["temperature"]),
+                top_p=float(p_cfg["topP"]),
+                repeat_penalty=float(p_cfg["repeatPenalty"]),
+                max_tokens=int(p_cfg["maxTokens"]),
             )
             dialogue = None if chosen_impulse == "SILENT_ACTION" else proposal.get("dialogue")
             tactic = proposal.get("tactic") if proposal.get("tactic") in TACTICS else "DEFLECT"
 
-            # Deterministic rapidfuzz echo guard (01.Main_Idea.md failure mode #3)
-            prev_dialogue = get_effective_dialogue(branch, len(branch) - 1)
-            is_echo, echo_score = detect_echo(prev_dialogue, dialogue)
-            if is_echo:
-                echo_warning = f"Echo similarity {echo_score}% detected against previous line."
+            if g_cfg["echoGuardEnabled"]:
+                prev_dialogue = get_effective_dialogue(branch, len(branch) - 1)
+                is_echo, echo_score = detect_echo(
+                    prev_dialogue, dialogue, threshold=float(g_cfg["echoThreshold"])
+                )
+                if is_echo:
+                    echo_warning = (
+                        f"Echo similarity {echo_score}% detected against previous line "
+                        f"(threshold {g_cfg['echoThreshold']}%)."
+                    )
 
-            # System 1 fast physics gate
             valid_prob = self.arbiter.check_physics(
                 {
                     "zones": packet.stage.zones,
@@ -294,7 +353,7 @@ class RehearsalEngine:
                     "proposed_action": proposal.get("physical_action", ""),
                 }
             )
-            if valid_prob >= 0.85:
+            if valid_prob >= float(t_cfg["physicsAutoApproveMin"]):
                 system_one_saved_world = True
                 next_world = prev_node["world_state"]
                 physics_check = {
@@ -326,7 +385,9 @@ class RehearsalEngine:
                 }
 
             interrupt_override = (
-                compute_interrupt_cut(prev_node["dialogue"])
+                compute_interrupt_cut(
+                    prev_node["dialogue"], cut_ratio=float(g_cfg["interruptCutRatio"])
+                )
                 if chosen_impulse == "INTERRUPT" and prev_node.get("dialogue")
                 else None
             )
@@ -347,6 +408,7 @@ class RehearsalEngine:
                 "ambient_event": physics_check.get("ambient_event"),
                 "world_state": next_world,
                 "consumed_whisper": whisper,
+                "echo_warning": echo_warning,
                 "pulse": pulse,
                 "physics_check": physics_check,
                 "created_at": utc_now_iso(),
@@ -356,12 +418,20 @@ class RehearsalEngine:
         tree["head_id"] = committed["beat_id"]
 
         updated_branch = get_branch(tree)
+        beat_count = max(0, len(updated_branch) - 1)
+        scheduled_check = (
+            int(l_cfg["forceDirectorEvery"]) > 0
+            and beat_count > 0
+            and beat_count % int(l_cfg["forceDirectorEvery"]) == 0
+        )
+
         can_skip_director = (
             not force_director_check
+            and not scheduled_check
             and not echo_warning
             and pulse["director_gate"]["choice"] == "LET_PLAY"
-            and pulse["director_gate"]["confidence"] > 0.70
-            and pulse["folded_too_early"]["noul"] < 0.30
+            and pulse["director_gate"]["confidence"] > float(t_cfg["directorSkipConfidence"])
+            and pulse["folded_too_early"]["noul"] < float(t_cfg["foldedTooEarlyMax"])
         )
 
         system_one_saved_director = False
@@ -381,7 +451,7 @@ class RehearsalEngine:
                 "escalated_from_system_one": False,
             }
         else:
-            rewinds_left = max(0, max_rewinds - int(tree.get("rewinds_used", 0)))
+            rewinds_left = max(0, effective_max_rewinds - int(tree.get("rewinds_used", 0)))
             director_decision = self._run_director(
                 packet, updated_branch, rewinds_left, pulse, echo_warning
             )
@@ -445,6 +515,7 @@ class RehearsalEngine:
             "director_decision": director_decision,
             "did_rewind": did_rewind,
             "did_cut": did_cut,
+            "echo_warning": echo_warning,
             "system_one_saved_director": system_one_saved_director,
             "system_one_saved_world": system_one_saved_world,
         }
@@ -453,13 +524,22 @@ class RehearsalEngine:
         self,
         packet: CanovaccioPacket,
         tree: dict[str, Any],
-        include_anchors: bool = True,
+        include_anchors: Optional[bool] = None,
     ) -> dict[str, Any]:
+        s = self.settings
+        pw_cfg = resolve_role_config(s, "playwright")
+        p_cfg = pw_cfg["params"]
+        ll_cfg = s["llama"]
+        anchors = (
+            bool(s["playwright"]["defaultIncludeAnchors"])
+            if include_anchors is None
+            else bool(include_anchors)
+        )
         branch = get_branch(tree)
         heading = compose_scene_heading(packet)
         anchor_rule = (
             "Place a Fountain Note [[beat_xxx]] at the end of key lines/blocks for DAG traceability."
-            if include_anchors
+            if anchors
             else "Do NOT include [[beat_xxx]] anchors."
         )
         system_instruction = (
@@ -483,9 +563,16 @@ class RehearsalEngine:
         raw = self.generator.chat_text(
             system_instruction=system_instruction,
             user_input=user_input,
+            model=str(pw_cfg["model"]),
             slot_id=3,
-            grammar=PLAYWRIGHT_GBNF if self.backend == "llama" else None,
-            thinking_level="low",
+            use_kv_slots=bool(ll_cfg["useKvSlots"]),
+            cache_prompt=bool(ll_cfg["cachePrompt"]),
+            grammar=PLAYWRIGHT_GBNF if (self.backend == "llama" and ll_cfg["useGbnfGrammars"]) else None,
+            thinking_level=("low" if p_cfg["thinkingLevel"] == "minimal" else str(p_cfg["thinkingLevel"])),
+            temperature=float(p_cfg["temperature"]),
+            top_p=float(p_cfg["topP"]),
+            repeat_penalty=float(p_cfg["repeatPenalty"]),
+            max_tokens=max(1200, int(p_cfg["maxTokens"])),
         )
         editorial_plan, raw_fountain = split_playwright_output(raw)
         fountain_body = strip_fountain_heading(raw_fountain)
@@ -510,6 +597,11 @@ class RehearsalEngine:
         force_cue: bool,
         director_cue: Optional[str] = None,
     ) -> dict[str, Any]:
+        s = self.settings
+        w_cfg = resolve_role_config(s, "world")
+        p_cfg = w_cfg["params"]
+        ll_cfg = s["llama"]
+        w_lora = w_cfg.get("lora")
         sys_prompt = (
             "You are the Scenographer & World Physics Engine. Track physical reality and atmosphere.\n"
             f"Location: {compose_scene_heading(packet)}\n"
@@ -533,8 +625,17 @@ class RehearsalEngine:
                 {"role": "user", "content": user_content},
             ],
             json_schema=WORLD_JSON_SCHEMA,
+            model=str(w_cfg["model"]),
             slot_id=3,
-            thinking_level="minimal",
+            use_kv_slots=bool(ll_cfg["useKvSlots"]),
+            cache_prompt=bool(ll_cfg["cachePrompt"]),
+            lora_idx=int(w_lora["idx"]) if w_lora else None,
+            lora_scale=float(w_lora["scale"]) if w_lora else 1.0,
+            thinking_level=str(p_cfg["thinkingLevel"]),
+            temperature=float(p_cfg["temperature"]),
+            top_p=float(p_cfg["topP"]),
+            repeat_penalty=float(p_cfg["repeatPenalty"]),
+            max_tokens=int(p_cfg["maxTokens"]),
         )
 
     def _run_director(
@@ -545,17 +646,39 @@ class RehearsalEngine:
         pulse: dict[str, Any],
         echo_warning: Optional[str] = None,
     ) -> dict[str, Any]:
+        s = self.settings
+        d_cfg = resolve_role_config(s, "director")
+        p_cfg = d_cfg["params"]
+        ll_cfg = s["llama"]
+        d_lora = d_cfg.get("lora")
+        prev_rhythm = get_active_rhythm_note(branch)
+        rhythm_arc_line = (
+            f"\nAuthor Rhythm Arc: {packet.rhythm_arc.strip()}"
+            if packet.rhythm_arc and packet.rhythm_arc.strip()
+            else ""
+        )
+        prev_rhythm_line = (
+            f"\n- Previous Rhythm Direction: {prev_rhythm}" if prev_rhythm else ""
+        )
         sys_prompt = (
             "You are the Stage/Film Director running a live improvisation rehearsal.\n"
-            "Do NOT write dialogue. Protect dramatic tension, subtext, and the Canovaccio spine.\n"
+            "Do NOT write dialogue. Protect dramatic tension, subtext, shifting scene rhythm, and the Canovaccio spine.\n"
             f"Spine: {packet.spine}\n"
             f"Polarity: {packet.start_polarity} -> {packet.end_polarity}\n"
             "Soft Beats:\n"
             + "\n".join(f"  {i + 1}. {b}" for i, b in enumerate(packet.soft_beats))
+            + rhythm_arc_line
             + "\nContinuity Warnings:\n"
             + "\n".join(f"  - {w}" for w in packet.continuity_warnings)
             + f"\nValid Actor IDs: {', '.join(a.id for a in packet.actors)}"
-            + f"\nRewinds remaining: {rewinds_remaining}"
+            + f"\nRewinds remaining: {rewinds_remaining}\n\n"
+            "[RHYTHM DIRECTION]\n"
+            "- Update `rhythm_note` with ONE short, concrete tempo note (max 20 words) tailored to where "
+            "we are in the Soft Beats and polarity shift.\n"
+            "- Rhythm should shift inside a scene: spacious, quiet, passive/reflective reactions and "
+            "asymmetrical beats early on; tighter exchanges, follow-up beats, or interruptions as stakes "
+            "escalate (or sudden stillness after a blow).\n"
+            "- This note steers System 1 turn/impulse choices — never address actors directly inside `rhythm_note`."
         )
         echo_block = f"\n[ECHO GUARD WARNING]: {echo_warning}" if echo_warning else ""
         user_content = (
@@ -565,7 +688,7 @@ class RehearsalEngine:
             f"- Tension (0-3): {pulse['tension']['score']:.2f}\n"
             f"- Folded-too-early prob: {pulse['folded_too_early']['noul']:.2f}\n"
             f"- Gate: {pulse['director_gate']['choice']} (conf {pulse['director_gate']['confidence']:.2f})"
-            f"{echo_block}\n\nIssue your Director command as JSON."
+            f"{prev_rhythm_line}{echo_block}\n\nIssue your Director command and current rhythm_note as JSON."
         )
         res = self.generator.chat_json(
             messages=[
@@ -573,8 +696,17 @@ class RehearsalEngine:
                 {"role": "user", "content": user_content},
             ],
             json_schema=DIRECTOR_JSON_SCHEMA,
+            model=str(d_cfg["model"]),
             slot_id=2,
-            thinking_level="low",
+            use_kv_slots=bool(ll_cfg["useKvSlots"]),
+            cache_prompt=bool(ll_cfg["cachePrompt"]),
+            lora_idx=int(d_lora["idx"]) if d_lora else None,
+            lora_scale=float(d_lora["scale"]) if d_lora else 1.0,
+            thinking_level=("low" if p_cfg["thinkingLevel"] == "minimal" else str(p_cfg["thinkingLevel"])),
+            temperature=float(p_cfg["temperature"]),
+            top_p=float(p_cfg["topP"]),
+            repeat_penalty=float(p_cfg["repeatPenalty"]),
+            max_tokens=int(p_cfg["maxTokens"]),
         )
         res["escalated_from_system_one"] = True
         return res

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, Copy, Download, FileText, Loader2, RotateCcw } from "lucide-react";
 import { composeSceneHeading, getBranch } from "../shared/engineHelpers.js";
 import type { CanovaccioPacket, PlaywrightOutput, TakeTreeState } from "../shared/types.js";
@@ -8,6 +8,8 @@ interface ScriptViewProps {
   tree: TakeTreeState;
   scriptOutput: PlaywrightOutput | null;
   isCompiling: boolean;
+  defaultIncludeAnchors?: boolean;
+  defaultBodyOnly?: boolean;
   onCompile: (includeAnchors: boolean) => void;
   onJumpRewind: (beatId: string) => void;
 }
@@ -17,12 +19,22 @@ export function ScriptView({
   tree,
   scriptOutput,
   isCompiling,
+  defaultIncludeAnchors = true,
+  defaultBodyOnly = false,
   onCompile,
   onJumpRewind,
 }: ScriptViewProps) {
-  const [includeAnchors, setIncludeAnchors] = useState(true);
-  const [bodyOnly, setBodyOnly] = useState(false);
+  const [includeAnchors, setIncludeAnchors] = useState(defaultIncludeAnchors);
+  const [bodyOnly, setBodyOnly] = useState(defaultBodyOnly);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setIncludeAnchors(defaultIncludeAnchors);
+  }, [defaultIncludeAnchors]);
+
+  useEffect(() => {
+    setBodyOnly(defaultBodyOnly);
+  }, [defaultBodyOnly]);
 
   const branch = getBranch(tree);
   const hasBeats = branch.length > 1;

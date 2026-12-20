@@ -14,8 +14,9 @@ from .engine import RehearsalEngine
 from .models import CanovaccioPacket, fork_from, get_branch
 from .packet_io import build_white_words_draft_ops, dump_packet_yaml
 from .projection import build_actor_messages
+from .providers import discover_models
 
-app = FastAPI(title="Canovaccio Rehearsal Engine", version="0.1.0")
+app = FastAPI(title="Canovaccio Rehearsal Engine", version="0.2.0")
 
 cors_origins = [
     o.strip()
@@ -33,13 +34,18 @@ app.add_middleware(
 )
 
 
-def _engine() -> RehearsalEngine:
-    return RehearsalEngine()
+def _engine(settings: Optional[dict[str, Any]] = None) -> RehearsalEngine:
+    return RehearsalEngine(settings=settings)
+
+
+class DiscoverRequest(BaseModel):
+    provider: str = "gemini"
 
 
 class PacketTreeRequest(BaseModel):
     packet: dict[str, Any]
     tree: dict[str, Any]
+    settings: Optional[dict[str, Any]] = None
 
 
 class StepRequest(PacketTreeRequest):
@@ -47,7 +53,7 @@ class StepRequest(PacketTreeRequest):
 
 
 class CompileRequest(PacketTreeRequest):
-    includeAnchors: bool = True
+    includeAnchors: Optional[bool] = None
 
 
 class RewindRequest(BaseModel):
@@ -70,21 +76,28 @@ class DraftOpsRequest(PacketTreeRequest):
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    backend = (os.getenv("CANOVACCIO_BACKEND") or "gemini").strip().lower()
     return {
         "ok": True,
-        "backend": backend,
-        "hasKey": bool(os.getenv("GEMINI_API_KEY", "").strip()),
-        "llamaBaseUrl": os.getenv("LLAMA_BASE_URL", "http://127.0.0.1:8080"),
-        "kevBaseUrl": os.getenv("KEV_BASE_URL", "http://127.0.0.1:9931"),
+        "hasGeminiKey": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "hasLlamaUrl": bool(os.getenv("LLAMA_BASE_URL", "").strip()),
+        "hasKevUrl": bool(os.getenv("KEV_BASE_URL", "").strip()),
+        "hasOpenAiCompatUrl": bool(os.getenv("OPENAI_COMPAT_BASE_URL", "").strip()),
+        "hasOpenAiCompatKey": bool(os.getenv("OPENAI_COMPAT_API_KEY", "").strip()),
+        "hasPythonBackendUrl": True,
+        "activeRuntime": "python",
     }
+
+
+@app.post("/api/models/discover")
+def models_discover(req: DiscoverRequest) -> dict[str, Any]:
+    return discover_models(req.provider)
 
 
 @app.post("/api/rehearsal/pulse")
 def pulse(req: PacketTreeRequest) -> dict[str, Any]:
     try:
         packet = CanovaccioPacket.from_dict(req.packet)
-        result = _engine().run_pulse(packet, get_branch(req.tree))
+        result = _engine(req.settings).run_pulse(packet, get_branch(req.tree))
         return {"pulse": result}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -95,10 +108,11 @@ def step(req: StepRequest) -> dict[str, Any]:
     try:
         packet = CanovaccioPacket.from_dict(req.packet)
         opts = req.options or {}
-        return _engine().step(
+        max_rewinds = int(opts["maxRewinds"]) if "maxRewinds" in opts and opts["maxRewinds"] is not None else None
+        return _engine(req.settings).step(
             packet,
             req.tree,
-            max_rewinds=int(opts.get("maxRewinds", 3)),
+            max_rewinds=max_rewinds,
             force_actor_id=opts.get("forceActorId"),
             force_impulse_type=opts.get("forceImpulseType"),
             force_director_check=bool(opts.get("forceDirectorCheck", False)),
@@ -133,7 +147,9 @@ def inspect_projection(req: ProjectionRequest) -> dict[str, Any]:
 def compile_script(req: CompileRequest) -> dict[str, Any]:
     try:
         packet = CanovaccioPacket.from_dict(req.packet)
-        return _engine().compile_playwright(packet, req.tree, include_anchors=req.includeAnchors)
+        return _engine(req.settings).compile_playwright(
+            packet, req.tree, include_anchors=req.includeAnchors
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

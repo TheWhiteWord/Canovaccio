@@ -77,6 +77,7 @@ DIRECTOR_JSON_SCHEMA = {
         "target_actor",
         "instruction",
         "rewind_to_beat_id",
+        "rhythm_note",
     ],
     "properties": {
         "tension_score": {"type": "integer", "minimum": 1, "maximum": 10},
@@ -89,5 +90,6 @@ DIRECTOR_JSON_SCHEMA = {
         "target_actor": {"type": ["string", "null"]},
         "instruction": {"type": ["string", "null"]},
         "rewind_to_beat_id": {"type": ["string", "null"]},
+        "rhythm_note": {"type": ["string", "null"]},
     },
 }
