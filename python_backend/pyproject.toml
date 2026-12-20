@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "canovaccio-backend"
+version = "0.1.0"
+description = "Dual-backend Python rehearsal engine for Canovaccio (FastAPI + FastMCP, Gemini API and local llama.cpp/Kev-4B)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "rapidfuzz>=3.0",
+    "python-frontmatter>=1.0",
+    "pyyaml>=6.0",
+    "regex>=2026.0",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "mcp>=1.0",
+]
+
+[project.optional-dependencies]
+gemini = ["google-genai>=1.0"]
+
+[project.scripts]
+canovaccio-api = "canovaccio.api:main"
+canovaccio-mcp = "canovaccio.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

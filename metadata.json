@@ -1,0 +1,8 @@
+{
+  "name": "Canovaccio",
+  "description": "A headless multi-agent theatrical rehearsal engine powered by System 1 decision arbitration, strict projection-filtered improv actors, a branching Take Tree DAG, a Playwright Fountain compiler, and White Words draft integration.",
+  "permissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

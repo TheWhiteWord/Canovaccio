@@ -1,0 +1,6 @@
+{
+  "summary": "Implementation plan to add a dual-backend Python package (FastAPI + Uvicorn + FastMCP + White Words dependencies) supporting both Gemini API (Interactions & Decisions) and local llama.cpp/Kev-4B while keeping the live Node.js web studio running on port 3000.",
+  "updatedAt": "2026-12-20T02:18:58.290571770Z",
+  "requestFeedback": true,
+  "userFacing": true
+}
